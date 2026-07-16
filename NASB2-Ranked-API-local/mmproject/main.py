@@ -32,10 +32,48 @@ queue_names = []
 RATINGS_FILE = Path("ratings.json")
 DEFAULT_MU = 25.0
 DEFAULT_SIGMA = 8.333
+MATCH_SCORE_THRESHOLD = 6.0
+SIGMA_WEIGHT = 0.25
 LEADERBOARD_CHANNEL_ID = int(os.getenv("LEADERBOARD_CHANNEL_ID", "1522802165884911656"))
 LEADERBOARD_REFRESH_SECONDS = int(os.getenv("LEADERBOARD_REFRESH_SECONDS", "15"))
 LEADERBOARD_LIMIT = int(os.getenv("LEADERBOARD_LIMIT", "10"))
 token = os.getenv("DISCORD_TOKEN") or os.getenv("TOKEN")
+
+
+def select_best_match(queue_ids, queue_names):
+    if len(queue_ids) < 2:
+        return None
+
+    best_pair = None
+    best_score = None
+
+    for i in range(len(queue_ids)):
+        for j in range(i + 1, len(queue_ids)):
+            player1_id = queue_ids[i]
+            player2_id = queue_ids[j]
+            p1_data = get_player_rating(player1_id)
+            p2_data = get_player_rating(player2_id)
+
+            mu_gap = abs(p1_data["mu"] - p2_data["mu"])
+            sigma_gap = abs(p1_data.get("sigma", DEFAULT_SIGMA) - p2_data.get("sigma", DEFAULT_SIGMA))
+            score = mu_gap + (SIGMA_WEIGHT * sigma_gap)
+
+            if best_score is None or score < best_score:
+                best_score = score
+                best_pair = {
+                    "player1_id": player1_id,
+                    "player2_id": player2_id,
+                    "player1_name": queue_names[i],
+                    "player2_name": queue_names[j],
+                    "player1_index": i,
+                    "player2_index": j,
+                    "score": score,
+                }
+
+    if best_pair is None or best_score is None:
+        return None
+
+    return best_pair, best_score <= MATCH_SCORE_THRESHOLD
 
 
 def load_player_ratings():
@@ -132,7 +170,7 @@ async def on_ready():
 
 @bot.event
 async def on_member_join(member):
-    await member.send(f"Welcome to the AFQM Ranked Lounge, {member.name}!")
+    await member.send(f"Welcome to the NASB2 Ranked Lounge, {member.name}!")
 
 @bot.event
 async def on_message(message):
@@ -189,17 +227,33 @@ async def queue(ctx):
         
     # 3. Matchmaking trigger (when 2 or more players are waiting)
     if len(server_queue) >= 2:
-        await ctx.send(f"**{len(server_queue)}** players are on da list. gonna put some of ya in a match.")
-        
-        # Pull the first two oldest player IDs out of the queue
-        player1_id = server_queue[0]
-        player2_id = server_queue[1]
-        player1_name = queue_names[0]
-        player2_name = queue_names[1]
-        
+        match_result = select_best_match(server_queue, queue_names)
+
+        if match_result is None:
+            await ctx.send("not enough people in the queue to make a match yet.")
+            return
+
+        match_pair, within_threshold = match_result
+
+        if within_threshold:
+            await ctx.send(
+                f"**{len(server_queue)}** players are on da list. gonna put some of ya in a match."
+                f" closest MU spread: `{match_pair['score']:.2f}`"
+            )
+        else:
+            await ctx.send(
+                f"no close-enough match found, so im using the closest available pair instead."
+                f" spread: `{match_pair['score']:.2f}`"
+            )
+
+        player1_id = match_pair["player1_id"]
+        player2_id = match_pair["player2_id"]
+        player1_name = match_pair["player1_name"]
+        player2_name = match_pair["player2_name"]
+
         p1_data = get_player_rating(player1_id)
         p2_data = get_player_rating(player2_id)
-        
+
         p1mu = p1_data["mu"]
         p2mu = p2_data["mu"]
 
@@ -207,13 +261,13 @@ async def queue(ctx):
         guild = ctx.guild
         p1_member = guild.get_member(player1_id) or await guild.fetch_member(player1_id)
         p2_member = guild.get_member(player2_id) or await guild.fetch_member(player2_id)
-        
+
         # Setup private channel text visibility overwrites
-        staff_role = discord.utils.get(guild.roles, name="Staff") 
+        staff_role = discord.utils.get(guild.roles, name="Staff")
         overwrites = {
-            guild.default_role: discord.PermissionOverwrite(read_messages=False), # Hide from everyone
-            p1_member: discord.PermissionOverwrite(read_messages=True, send_messages=True), # Allow player 1
-            p2_member: discord.PermissionOverwrite(read_messages=True, send_messages=True), # Allow player 2
+            guild.default_role: discord.PermissionOverwrite(read_messages=False),  # Hide from everyone
+            p1_member: discord.PermissionOverwrite(read_messages=True, send_messages=True),  # Allow player 1
+            p2_member: discord.PermissionOverwrite(read_messages=True, send_messages=True),  # Allow player 2
         }
         if staff_role:
             overwrites[staff_role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
@@ -221,10 +275,10 @@ async def queue(ctx):
         # 5. Spin up the private text room
         channel_name = f"match-{player1_name}-vs-{player2_name}"
         match_channel = await guild.create_text_channel(name=channel_name, overwrites=overwrites)
-        
+
         # Track that this live room belongs to these two specific player IDs
         active_matches[match_channel.id] = (player1_id, player2_id)
-        
+
         # Send details directly into the newly generated room
         await match_channel.send(
             f" welcome {p1_member.mention} and {p2_member.mention} to your private grudge match\n"
@@ -233,16 +287,23 @@ async def queue(ctx):
             f"{player2_name}: `{p2mu:.2f}`\n\n"
             f"use `!report` to get my attention when you guys are done."
         )
-        
+
         # 6. QUEUE CLEANUP
-        # Delete only the 2 matched individuals from the front of the queue
-        del server_queue[:2]
-        del queue_names[:2]
+        for index in sorted([match_pair["player1_index"], match_pair["player2_index"]], reverse=True):
+            del server_queue[index]
+            del queue_names[index]
 
 @tasks.loop(seconds=LEADERBOARD_REFRESH_SECONDS)
 async def leaderboard_task():
     await update_leaderboard_message()
 
+@bot.command()
+async def rating(ctx):
+    player_id = str(ctx.author.id)
+    rating_data = get_player_rating(player_id)
+    mu = rating_data.get("mu", DEFAULT_MU)
+    sigma = rating_data.get("sigma", DEFAULT_SIGMA)
+    await ctx.send(f"ayo, {ctx.author.mention}, your current rating is {mu:.2f}, with a discrepancy of {sigma:.2f}")
         
 @bot.command()
 async def leaderboard(ctx):
@@ -353,7 +414,7 @@ async def report(ctx):
     await ctx.send(f"{ctx.author.mention}, who won? gimme da deets.")
     
     try:
-        next_message = await bot.wait_for('message', timeout=15.0)
+        next_message = await bot.wait_for('message', timeout=30.0)
         if checked:
             return
 
@@ -387,9 +448,6 @@ async def report(ctx):
             winner_id = next_message.author.id
             loser_id = player2_id if winner_id == player1_id else player1_id
 
-        if winner_id is None:
-            await ctx.send("huh? i dont got a clue what youre talkin about. speak up.")
-            return
 
         # Normalize names for messaging
         if winner_id == player1_id:
@@ -414,7 +472,7 @@ async def report(ctx):
             return m.channel == ctx.channel and m.author.id == loser_id
 
         try:
-            confirm_msg = await bot.wait_for('message', timeout=15.0, check=confirm_check)
+            confirm_msg = await bot.wait_for('message', timeout=30.0, check=confirm_check)
         except asyncio.TimeoutError:
             await ctx.send("No confirmation from the other player. use !report again when you're ready.")
             return
@@ -469,7 +527,7 @@ async def report(ctx):
             except discord.Forbidden:
                 pass
         else:
-            await ctx.send("Confirmation didn't match — match not recorded.")
+            await ctx.send("well, the confirmation didnt make any sense. this isnt goin in da scroll.")
 
     except asyncio.TimeoutError:
         await ctx.send("ya took too long. use !report to get my attention again when you're ready.")
