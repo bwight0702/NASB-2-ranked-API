@@ -178,7 +178,7 @@ async def on_message(message):
         return
 
     if "balls" in message.content.lower():
-        await message.channel.send(f'what the??? sex penis???')
+        await message.channel.send(f'hehe balls')
 
     await bot.process_commands(message)
 
